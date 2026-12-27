@@ -1,0 +1,287 @@
+import ast
+import inspect
+import json
+import traceback
+from pathlib import Path
+
+import flet as ft
+
+
+CARPETA = Path.home() / ".mi_simulador"
+ARCHIVO = CARPETA / "proyectos.json"
+
+
+class PaginaDePrueba:
+    """Adaptador para colocar los controles de la app probada en la vista previa."""
+
+    def __init__(self, pagina_real, contenedor):
+        self.pagina_real = pagina_real
+        self.contenedor = contenedor
+        self.title = "Vista previa"
+        self.theme_mode = None
+        self.bgcolor = None
+        self.padding = 10
+        self.scroll = None
+
+    @property
+    def controls(self):
+        return self.contenedor.controls
+
+    def add(self, *controles):
+        self.contenedor.controls.extend(controles)
+        self.pagina_real.update()
+
+    def update(self):
+        self.pagina_real.update()
+
+
+def cargar_proyectos():
+    try:
+        datos = json.loads(ARCHIVO.read_text(encoding="utf-8"))
+        return datos if isinstance(datos, dict) else {}
+    except (FileNotFoundError, json.JSONDecodeError):
+        return {}
+
+
+def guardar_proyectos(proyectos):
+    CARPETA.mkdir(parents=True, exist_ok=True)
+    ARCHIVO.write_text(
+        json.dumps(proyectos, ensure_ascii=False, indent=2),
+        encoding="utf-8",
+    )
+
+
+def main(page: ft.Page):
+    page.title = "Mi simulador de apps"
+    page.padding = 16
+    page.scroll = ft.ScrollMode.AUTO
+
+    proyectos = cargar_proyectos()
+    seleccionados = set()
+
+    nombre = ft.TextField(
+        label="Nombre del proyecto",
+        hint_text="Escribe un nombre para guardarlo",
+    )
+
+    codigo = ft.TextField(
+        label="Pega aquí el código completo de tu app Flet",
+        multiline=True,
+        min_lines=12,
+        max_lines=22,
+    )
+
+    resultado = ft.TextField(
+        value="Pega código y pulsa «Vista previa».",
+        multiline=True,
+        read_only=True,
+        min_lines=2,
+        max_lines=10,
+    )
+
+    vista_previa = ft.Column(controls=[], spacing=10)
+    lista_proyectos = ft.Column(controls=[], spacing=6)
+
+    def comprobar_sintaxis(e):
+        texto = codigo.value or ""
+
+        if not texto.strip():
+            resultado.value = "Primero pega código Python."
+        else:
+            try:
+                ast.parse(texto)
+                resultado.value = "Sintaxis correcta."
+            except SyntaxError as error:
+                resultado.value = (
+                    f"Error de sintaxis en la línea {error.lineno}: "
+                    f"{error.msg}"
+                )
+
+        page.update()
+
+    async def mostrar_vista_previa(e):
+        texto = codigo.value or ""
+        vista_previa.controls.clear()
+
+        if not texto.strip():
+            resultado.value = "Primero pega el código de la app."
+            page.update()
+            return
+
+        try:
+            arbol = ast.parse(texto)
+
+            # Evita que la llamada normal de una app Flet abra
+            # una segunda aplicación con ft.run(main).
+            arbol.body = [
+                nodo
+                for nodo in arbol.body
+                if not (
+                    isinstance(nodo, ast.Expr)
+                    and isinstance(nodo.value, ast.Call)
+                    and isinstance(nodo.value.func, ast.Attribute)
+                    and isinstance(nodo.value.func.value, ast.Name)
+                    and nodo.value.func.value.id == "ft"
+                    and nodo.value.func.attr == "run"
+                )
+            ]
+
+            espacio = {"__name__": "__vista_previa__"}
+
+            exec(
+                compile(arbol, "<codigo_de_prueba>", "exec"),
+                espacio,
+            )
+
+            constructor = espacio.get("main")
+
+            if not callable(constructor):
+                raise ValueError(
+                    "No encontré una función main(page). "
+                    "La app de prueba debe definirla."
+                )
+
+            pagina_prueba = PaginaDePrueba(page, vista_previa)
+            respuesta = constructor(pagina_prueba)
+
+            if inspect.isawaitable(respuesta):
+                await respuesta
+
+            resultado.value = "Vista previa cargada dentro del simulador."
+
+        except Exception:
+            resultado.value = (
+                "Error al crear la vista previa:\n"
+                + traceback.format_exc()
+            )
+
+        page.update()
+
+    def cerrar_vista_previa(e):
+        vista_previa.controls.clear()
+        resultado.value = "Vista previa cerrada."
+        page.update()
+
+    def guardar_proyecto(e):
+        titulo = (nombre.value or "").strip()
+        texto = codigo.value or ""
+
+        if not titulo:
+            resultado.value = "Es obligatorio escribir un nombre."
+        elif not texto.strip():
+            resultado.value = "No hay código para guardar."
+        else:
+            proyectos[titulo] = texto
+            guardar_proyectos(proyectos)
+            resultado.value = f"Proyecto guardado: {titulo}"
+            actualizar_lista()
+
+        page.update()
+
+    def actualizar_lista():
+        lista_proyectos.controls.clear()
+
+        if not proyectos:
+            lista_proyectos.controls.append(
+                ft.Text("Todavía no hay proyectos guardados.")
+            )
+        else:
+            for titulo in sorted(proyectos):
+                casilla = ft.Checkbox(
+                    label=titulo,
+                    value=titulo in seleccionados,
+                )
+
+                def cambiar_seleccion(e, proyecto=titulo):
+                    if e.control.value:
+                        seleccionados.add(proyecto)
+                    else:
+                        seleccionados.discard(proyecto)
+
+                def abrir_proyecto(e, proyecto=titulo):
+                    nombre.value = proyecto
+                    codigo.value = proyectos[proyecto]
+                    vista_previa.controls.clear()
+                    resultado.value = f"Proyecto abierto: {proyecto}"
+                    page.update()
+
+                casilla.on_change = cambiar_seleccion
+
+                lista_proyectos.controls.append(
+                    ft.Row(
+                        controls=[
+                            casilla,
+                            ft.Button(
+                                content="Abrir",
+                                on_click=abrir_proyecto,
+                            ),
+                        ]
+                    )
+                )
+
+        page.update()
+
+    def eliminar_seleccionados(e):
+        if not seleccionados:
+            resultado.value = (
+                "Marca la casilla de al menos un proyecto para eliminarlo."
+            )
+        else:
+            for proyecto in seleccionados.copy():
+                proyectos.pop(proyecto, None)
+
+            seleccionados.clear()
+            guardar_proyectos(proyectos)
+            resultado.value = "Proyectos seleccionados eliminados."
+            actualizar_lista()
+
+        page.update()
+
+    page.add(
+        ft.Text("Mi simulador de apps", size=26),
+        ft.Text(
+            "Vista previa para apps Flet sencillas con una función "
+            "main(page) o async def main(page)."
+        ),
+        nombre,
+        codigo,
+        ft.Row(
+            controls=[
+                ft.Button(
+                    content="Comprobar sintaxis",
+                    on_click=comprobar_sintaxis,
+                ),
+                ft.Button(
+                    content="Vista previa",
+                    on_click=mostrar_vista_previa,
+                ),
+                ft.Button(
+                    content="Cerrar vista previa",
+                    on_click=cerrar_vista_previa,
+                ),
+                ft.Button(
+                    content="Guardar proyecto",
+                    on_click=guardar_proyecto,
+                ),
+            ],
+            wrap=True,
+        ),
+        resultado,
+        ft.Text("Vista previa", size=20),
+        ft.Container(
+            content=vista_previa,
+            padding=12,
+        ),
+        ft.Divider(),
+        ft.Text("Proyectos guardados", size=20),
+        lista_proyectos,
+        ft.Button(
+            content="Eliminar seleccionados",
+            on_click=eliminar_seleccionados,
+        ),
+    )
+
+    actualizar_lista()
+
+
+ft.run(main)
